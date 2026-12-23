@@ -24,6 +24,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("distributed-functions", help="print the CREATE FUNCTION statement of sql/distributed.sql")
     sub.add_parser("staged-functions", help="print the CREATE FUNCTION statements of sql/staged.sql")
+    sub.add_parser("kv-cache-schema", help="print the shared KV cache DDL of sql/kv_cache.sql")
 
     dr = sub.add_parser("drop", help="remove a model from a data directory")
     dr.add_argument("--db", required=True)
@@ -50,6 +51,10 @@ def main(argv: list[str] | None = None) -> int:
         from .staged_sql import functions_sql
 
         sys.stdout.write(functions_sql())
+    elif a.cmd == "kv-cache-schema":
+        from .staged_sql import kv_cache_sql
+
+        sys.stdout.write(kv_cache_sql())
     elif a.cmd == "drop":
         from .load import drop
 

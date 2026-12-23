@@ -46,6 +46,10 @@ FORMAT RawBLOB</query>
         <query>SELECT 'stage-ready' FORMAT TSVRaw</query>
       </handler>
     </rule>
+    <!-- One stage of a generation: run the local layers, persist the new KV rows, return the
+         activations. A SELECT cannot write, so the INSERT is reached through llm_put_kv_rows,
+         a direct HTTP dictionary onto /llm/kv-put below. Concatenating its reply into the
+         response makes the write a data dependency of the reply, so it runs first. -->
     <rule>
       <url>/llm/stage</url>
       <methods>POST</methods>
@@ -54,11 +58,45 @@ FORMAT RawBLOB</query>
         <query>WITH
     {_request_body:String} AS body,
     arrayFirst(i -&gt; ascii(substring(body, i, 1)) &lt; 128, range(1, 11)) AS prefix_size,
-    substring(body, prefix_size + 1) AS request
-SELECT request, assumeNotNull(llm_forward_stage(request)) AS response
+    substring(body, prefix_size + 1) AS request,
+    assumeNotNull(llm_forward_stage(request)) AS staged
+SELECT request, concat(llm_put_kv_rows(staged.1), staged.2) AS response
 WHERE throwIf(prefix_size = 0 OR formatRowNoNewline('RowBinary', request) != body,
               'Expected one RowBinary stage request') = 0
 FORMAT RowBinary</query>
+        <content_type>application/octet-stream</content_type>
+      </handler>
+    </rule>
+    <!-- The only statement that writes the cache. A predefined_query_handler runs its first
+         &lt;query&gt; and nothing else, so this route cannot also return a value; it answers with an
+         empty body, which dictGet reads as ''. -->
+    <rule>
+      <url>/llm/kv-put</url>
+      <methods>POST</methods>
+      <handler>
+        <type>predefined_query_handler</type>
+        <query>INSERT INTO llm_kv_cache
+WITH
+    {_request_body:String} AS body,
+    arrayFirst(i -&gt; ascii(substring(body, i, 1)) &lt; 128, range(1, 11)) AS prefix_size,
+    substring(body, prefix_size + 1) AS request
+SELECT row.1, row.2, row.3, llm_unpack_stage_vector(row.4), llm_unpack_stage_vector(row.5)
+FROM (SELECT arrayJoin(JSONExtract(request, 'Array(Tuple(String, Int32, UInt32, String, String))')) AS row)
+WHERE throwIf(prefix_size = 0, 'Expected one RowBinary stage request') = 0</query>
+        <content_type>application/octet-stream</content_type>
+      </handler>
+    </rule>
+    <!-- Drop one generation's rows once it has finished. -->
+    <rule>
+      <url>/llm/kv-drop</url>
+      <methods>POST</methods>
+      <handler>
+        <type>predefined_query_handler</type>
+        <query>DELETE FROM llm_kv_cache
+WHERE key LIKE concat('%\t', replaceAll(replaceAll(replaceAll(
+    substring({_request_body:String},
+              arrayFirst(i -&gt; ascii(substring({_request_body:String}, i, 1)) &lt; 128, range(1, 11)) + 1),
+    '\\', '\\\\'), '%', '\\%'), '_', '\\_'), '\t%')</query>
         <content_type>application/octet-stream</content_type>
       </handler>
     </rule>

@@ -6,10 +6,14 @@ CREATE OR REPLACE FUNCTION llm_unpack_stage_vector AS (bytes_) ->
 CREATE OR REPLACE FUNCTION llm_forward_stage AS (decode_stage_request_) -> (
 WITH RECURSIVE
 decode_stage_request_ AS stage_payload,
-JSONExtract(stage_payload, 'Tuple(String, Array(Tuple(String, Int32, UInt32, UInt32, String, String)))') AS stage_input,
+JSONExtract(stage_payload, 'Tuple(String, String, Array(Tuple(String, Int32, UInt32, UInt32, String, String)))') AS stage_input,
 stage_input.1 AS stage_model,
+stage_input.2 AS stage_session,
 (SELECT any(layer_start) FROM llm_pipeline_stages WHERE model = stage_model) AS stage_start,
 (SELECT any(layer_end) FROM llm_pipeline_stages WHERE model = stage_model) AS stage_end,
+-- Everything before the first input position is already in the cache. Prefill sends
+-- position 0, so the range is empty and nothing is read.
+(SELECT min(row.3) FROM (SELECT arrayJoin(stage_input.3) AS row)) AS stage_first_pos,
 assumeNotNull((SELECT any(n_layer) FROM models WHERE model = stage_model)) AS g_n_layer,
 assumeNotNull((SELECT any(n_head) FROM models WHERE model = stage_model)) AS g_n_head,
 assumeNotNull((SELECT any(n_head_kv) FROM models WHERE model = stage_model)) AS g_n_head_kv,
@@ -28,19 +32,29 @@ r AS
     SELECT kind, layer, pos AS t, pos, token, x, v, toUInt32(0) AS lim
     FROM
     (
-        SELECT row.1 AS kind, row.2 AS layer, row.3 AS pos, row.4 AS token,
-               llm_unpack_stage_vector(row.5) AS x, llm_unpack_stage_vector(row.6) AS v
-        FROM (SELECT arrayJoin(stage_input.2) AS row)
-        WHERE row.1 != 'input'
-        UNION ALL
-        SELECT 'x', toInt32(stage_start), i.pos, i.token,
-               arrayMap(e -> toFloat32(e * g_embedding_scale), v.vec), CAST([] AS Array(Float32))
+        SELECT 'x' AS kind, toInt32(stage_start) AS layer, i.pos AS pos, i.token AS token,
+               arrayMap(e -> toFloat32(e * g_embedding_scale), v.vec) AS x, CAST([] AS Array(Float32)) AS v
         FROM (SELECT token_id, vec FROM vocab WHERE model = stage_model) AS v
         INNER JOIN
         (
-            SELECT row.3 AS pos, row.4 AS token FROM (SELECT arrayJoin(stage_input.2) AS row)
+            SELECT row.3 AS pos, row.4 AS token FROM (SELECT arrayJoin(stage_input.3) AS row)
             WHERE row.1 = 'input'
         ) AS i ON v.token_id = i.token
+        UNION ALL
+        SELECT row.1 AS kind, row.2 AS layer, row.3 AS pos, row.4 AS token,
+               llm_unpack_stage_vector(row.5) AS x, llm_unpack_stage_vector(row.6) AS v
+        FROM (SELECT arrayJoin(stage_input.3) AS row)
+        WHERE row.1 = 'x'
+        UNION ALL
+        SELECT 'kv' AS kind, c.layer AS layer, c.pos AS pos, toUInt32(0) AS token,
+               c.x AS x, c.v AS v
+        FROM llm_kv_cache AS c
+        WHERE c.key IN
+        (
+            SELECT llm_kv_key(stage_model, stage_session, l.layer, p.pos)
+            FROM (SELECT arrayJoin(range(stage_start, stage_end)) AS layer) AS l
+            CROSS JOIN (SELECT arrayJoin(range(stage_first_pos)) AS pos) AS p
+        )
     )
     WHERE throwIf(
         stage_start >= stage_end OR stage_end > g_n_layer
@@ -165,11 +179,18 @@ GROUP BY f.pos
     )
 )
 )
-SELECT toJSONString(groupArray((
-    kind, layer, pos, token, llm_pack_stage_vector(x), llm_pack_stage_vector(v)
-)))
+SELECT
+(
+    -- The rows to persist, for the writer handler, and the rows to hand back to the coordinator.
+    toJSONString(groupArrayIf((
+        llm_kv_key(stage_model, stage_session, layer, pos), layer, pos,
+        llm_pack_stage_vector(x), llm_pack_stage_vector(v)
+    ), kind = 'new_kv')),
+    toJSONString(groupArrayIf((
+        kind, layer, pos, token, llm_pack_stage_vector(x), llm_pack_stage_vector(v)
+    ), kind = 'tok' OR (kind = 'x' AND layer = stage_end AND stage_end < g_n_layer)))
+)
 FROM r
-WHERE kind IN ('new_kv', 'tok') OR (kind = 'x' AND layer = stage_end AND stage_end < g_n_layer)
 SETTINGS max_recursive_cte_evaluation_depth = 130
 );
 CREATE OR REPLACE FUNCTION llm_generate_staged AS (staged_model_, staged_prompt_, staged_limit_, staged_count_) -> (
@@ -181,22 +202,21 @@ WITH RECURSIVE
     (SELECT any(stop) FROM models WHERE model = staged_model_) AS stop_tokens,
     generation AS
     (
+        -- The session id is drawn once, in the anchor, and carried: the recursive step must
+        -- never draw a new one or the stages would address different cache rows.
         SELECT
             toUInt32(0) AS stage,
+            replaceAll(toString(generateUUIDv4()), '-', '') AS session,
             arrayMap((p, id) -> ('input', toInt32(0), toUInt32(p - 1), id, '', ''),
                      arrayEnumerate(prompt_ids), prompt_ids) AS activations,
-            arrayMap(i -> CAST([] AS Array(Tuple(String, Int32, UInt32, UInt32, String, String))), range(stage_count)) AS caches,
             CAST([] AS Array(UInt32)) AS tokens,
             toUInt8(empty(prompt_ids) OR token_limit = 0) AS done
         UNION ALL
         SELECT
             toUInt32(if(last_stage, 0, s.stage + 1)) AS stage,
+            s.session AS session,
             if(last_stage, [('input', toInt32(0), prediction.3, prediction.4, '', '')],
                 arrayFilter(row -> row.1 = 'x', response)) AS activations,
-            arrayMap((cache, index) -> if(index = s.stage + 1,
-                         arrayConcat(cache, arrayMap(row -> ('kv', row.2, row.3, row.4, row.5, row.6),
-                                      arrayFilter(row -> row.1 = 'new_kv', response))), cache),
-                     s.caches, arrayEnumerate(s.caches)) AS caches,
             if(last_stage AND NOT has(stop_tokens, prediction.4), arrayPushBack(s.tokens, prediction.4),
                s.tokens) AS tokens,
             toUInt8(last_stage AND (has(stop_tokens, prediction.4) OR length(s.tokens) + 1 >= token_limit)) AS done
@@ -205,10 +225,10 @@ WITH RECURSIVE
             SELECT *, arrayFirst(row -> row.1 = 'tok', response) AS prediction
             FROM
             (
-                SELECT g.stage AS stage, g.caches AS caches, g.tokens AS tokens,
+                SELECT g.stage AS stage, g.session AS session, g.tokens AS tokens,
                        length(g.activations) AS input_count, g.stage + 1 = stage_count AS last_stage,
                        arrayJoin([JSONExtract(llm_dispatch_stage(g.stage, toJSONString((
-                           staged_model_, arrayConcat(g.activations, g.caches[g.stage + 1])
+                           staged_model_, g.session, g.activations
                        ))), 'Array(Tuple(String, Int32, UInt32, UInt32, String, String))')]) AS response
                 FROM generation AS g WHERE NOT g.done
             )
@@ -219,7 +239,10 @@ WITH RECURSIVE
             'Stage response did not contain the expected output rows'
         ) = 0
     )
-SELECT tokens FROM generation WHERE done
+-- The drop reads the finished row, so it runs after the last stage request. Its result has to
+-- reach the output or column pruning removes the call: length('') is 0, so the slice is a no-op.
+SELECT arraySlice(tokens, 1, length(tokens) + length(llm_drop_kv_session(session)))
+FROM generation WHERE done
 SETTINGS max_recursive_cte_evaluation_depth = 32769,
          short_circuit_function_evaluation = 'force_enable'
 );

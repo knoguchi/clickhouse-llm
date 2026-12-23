@@ -121,7 +121,9 @@ scripts/demo_granite.sh "What is the capital of Japan?" 8
 
 Setup starts three local ClickHouse servers with data in `data/granite-cluster`
 and HTTP ports 18133–18135. Native ports follow the HTTP ports for all configured
-servers, starting at 18136 for a three-stage cluster. Rerun the same setup command to reuse loaded data
+servers, starting at 18136 for a three-stage cluster. One `clickhouse keeper` follows
+those, on the port after the native range, with its data in `data/granite-cluster/keeper`:
+the stages share their KV cache through it. Rerun the same setup command to reuse loaded data
 and start any stopped servers. If loading was interrupted, setup retries the
 unfinished nodes and keeps the completed ones. The demo starts any stopped servers
 in an already configured cluster before generating text. If a node fails to start,
@@ -142,9 +144,25 @@ scripts/demo_granite.sh "What is the capital of Japan?" 8
 
 The demo submits one ClickHouse query per generation. Each iteration of its SQL
 generation loop sends one HTTP request to the next ClickHouse stage. That server runs
-all of its local layers, and the last stage also picks the next token. The initiating
-server keeps the KV rows and sends each stage only its portion of the cache. The
+all of its local layers, and the last stage also picks the next token. The
 query uses direct HTTP dictionaries for these requests.
+
+No node holds the state of a generation. The KV cache lives in `llm_kv_cache`, a
+`KeeperMap` table every stage reads and writes, addressed by
+`llm_kv_key(model, session, layer, position)`: one znode per layer and position.
+The initiating server draws a session id in the anchor of its recursion and passes
+only that and the activations, so a stage request does not grow with the context.
+A stage reads the rows of its own layers for every position before the first one it
+was sent, and writes the new ones before answering. The last step of the generation
+drops that session's rows.
+
+A `SELECT` cannot write — there is no `INSERT` usable as an expression — so the
+stage's reply and its cache write are separate HTTP handlers. `/llm/stage` returns
+the activations; `/llm/kv-put` has an `INSERT` as its only statement and answers with
+an empty body, which `dictGet` reads as `''`. Concatenating that empty string into the
+reply makes the write a data dependency of the reply, which is what orders them.
+`/llm/kv-drop` does the same for the `DELETE`. A `predefined_query_handler` runs its
+first `<query>` and nothing else, so one route cannot both write and return a value.
 
 The demo timing includes tokenization, prefill and decode. Chat formatting, text
 decoding and model loading are outside the timed region. With a baseline, both

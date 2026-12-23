@@ -1,0 +1,16 @@
+<!-- Where the shared KV cache lives. llm_kv_cache is a KeeperMap table, so every stage needs a
+     Keeper to reach and a path prefix under which the table may create its znodes.
+
+     The port is the default for scripts/setup_cluster.sh, which starts one `clickhouse keeper`
+     for the cluster and overrides this port on the server's command line. A server whose Keeper
+     is not running still starts: only a statement that touches llm_kv_cache fails. The
+     single-server flow in the README never touches it. -->
+<clickhouse>
+  <keeper_map_path_prefix>/keeper_map_tables</keeper_map_path_prefix>
+  <zookeeper>
+    <node>
+      <host>127.0.0.1</host>
+      <port>19181</port>
+    </node>
+  </zookeeper>
+</clickhouse>

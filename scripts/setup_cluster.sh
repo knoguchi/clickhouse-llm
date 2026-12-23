@@ -72,10 +72,100 @@ stage_http_ready() {
     [[ $(curl -fsS --max-time 2 "http://127.0.0.1:$port/llm/stage-ready" 2>/dev/null) == stage-ready ]]
 }
 
+keeper_port() {
+    # After the HTTP range and the native range.
+    printf '%s' "$((base_port + 2 * (stages + baseline)))"
+}
+
+keeper_running() {
+    local dir="$cluster_dir/keeper" pid command
+    [[ -s "$dir/keeper.pid" ]] || return 1
+    read -r pid < "$dir/keeper.pid"
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    command=$(ps -ww -p "$pid" -o args=) || return 1
+    [[ $command == *clickhouse* && $command == *keeper* && $command == *"$dir/keeper.xml"* ]]
+}
+
+stop_keeper() {
+    local dir="$cluster_dir/keeper" pid attempt
+    keeper_running || return 0
+    read -r pid < "$dir/keeper.pid"
+    kill -TERM "$pid"
+    for (( attempt=0; attempt<90; attempt++ )); do
+        keeper_running || return 0
+        sleep 1
+    done
+    printf 'Keeper is still shutting down at %s\n' "$dir" >&2
+    return 1
+}
+
+# llm_kv_cache is a KeeperMap table shared by every stage, so the cluster needs one Keeper.
+start_keeper() {
+    local dir="$cluster_dir/keeper" port attempt
+    port=$(keeper_port)
+    if keeper_running; then
+        printf 'keeper 127.0.0.1:%s (already running)\n' "$port"
+        return 0
+    fi
+    mkdir -p -- "$dir"
+    cat > "$dir/keeper.xml" <<XML
+<clickhouse>
+    <logger><level>warning</level><log>$dir/keeper.log</log><errorlog>$dir/keeper.err.log</errorlog></logger>
+    <listen_host>127.0.0.1</listen_host>
+    <path>$dir/</path>
+    <keeper_server>
+        <tcp_port>$port</tcp_port>
+        <server_id>1</server_id>
+        <log_storage_path>$dir/coordination/log</log_storage_path>
+        <snapshot_storage_path>$dir/coordination/snapshots</snapshot_storage_path>
+        <coordination_settings>
+            <operation_timeout_ms>10000</operation_timeout_ms>
+            <session_timeout_ms>30000</session_timeout_ms>
+            <raft_logs_level>warning</raft_logs_level>
+        </coordination_settings>
+        <raft_configuration>
+            <server><id>1</id><hostname>127.0.0.1</hostname><port>$((port + 1))</port></server>
+        </raft_configuration>
+    </keeper_server>
+</clickhouse>
+XML
+    nohup clickhouse keeper --config-file="$dir/keeper.xml" --pid-file="$dir/keeper.pid" \
+        </dev/null >"$dir/startup.log" 2>&1 9>&- &
+    for (( attempt=0; attempt<45; attempt++ )); do
+        if keeper_running && [[ $(printf 'ruok' | timeout 2 nc -w 2 127.0.0.1 "$port" 2>/dev/null) == imok ]]; then
+            printf 'keeper 127.0.0.1:%s\n' "$port"
+            return 0
+        fi
+        sleep 1
+    done
+    printf 'Keeper did not start on port %s.\n' "$port" >&2
+    [[ -s "$dir/startup.log" ]] && tail -n 30 "$dir/startup.log" >&2
+    [[ -s "$dir/keeper.err.log" ]] && tail -n 30 "$dir/keeper.err.log" >&2
+    return 1
+}
+
 install_stage_sql() {
     local tcp_base=$1 index port
     for (( index=0; index<stages; index++ )); do
+        port=$((base_port + index))
         clickhouse client --host 127.0.0.1 --port "$((tcp_base + index))" --queries-file "$repo/sql/staged.sql" || return
+        # The KV cache table and the key function, then the two routes that write it. A SELECT
+        # cannot write, so every cache write goes through a direct HTTP dictionary whose handler
+        # has an INSERT or a DELETE as its only statement.
+        {
+            cat -- "$repo/sql/kv_cache.sql"
+            printf "CREATE DICTIONARY IF NOT EXISTS llm_kv_put (request String, response String)\n"
+            printf "PRIMARY KEY request SOURCE(HTTP(URL 'http://127.0.0.1:%s/llm/kv-put?wait_end_of_query=1' FORMAT 'RowBinary'))\n" "$port"
+            printf 'LAYOUT(COMPLEX_KEY_DIRECT());\n'
+            printf "CREATE DICTIONARY IF NOT EXISTS llm_kv_drop (request String, response String)\n"
+            printf "PRIMARY KEY request SOURCE(HTTP(URL 'http://127.0.0.1:%s/llm/kv-drop?wait_end_of_query=1' FORMAT 'RowBinary'))\n" "$port"
+            printf 'LAYOUT(COMPLEX_KEY_DIRECT());\n'
+            # Both handlers answer with an empty body, which dictGet reads as ''.
+            printf "CREATE OR REPLACE FUNCTION llm_put_kv_rows AS (kv_rows_) ->\n"
+            printf "    if(kv_rows_ = '[]', '', dictGet('llm_kv_put', 'response', tuple(kv_rows_)));\n"
+            printf "CREATE OR REPLACE FUNCTION llm_drop_kv_session AS (kv_session_) ->\n"
+            printf "    dictGet('llm_kv_drop', 'response', tuple(kv_session_));\n"
+        } | clickhouse client --host 127.0.0.1 --port "$((tcp_base + index))" --multiquery || return
     done
     {
         for (( index=0; index<stages; index++ )); do
@@ -101,6 +191,7 @@ start_nodes() {
         return 1
     fi
     local -a started=()
+    start_keeper || return 1
     for (( index=0; index<stages+baseline; index++ )); do
         db=$(node_dir "$index")
         port=$((base_port + index))
@@ -127,6 +218,7 @@ start_nodes() {
                 --path="$db/" --tmp_path="$db/tmp/" --user_files_path="$db/user_files/" \
                 --format_schema_path="$db/format_schemas/" --logger.log="$db/server.log" \
                 --logger.errorlog="$db/server.err.log" --http_port="$port" --tcp_port="$tcp_port" \
+                --zookeeper.node.port="$(keeper_port)" \
                 --background_schedule_pool_size=16 --background_buffer_flush_schedule_pool_size=4 \
                 --background_message_broker_schedule_pool_size=4 --background_distributed_schedule_pool_size=4 \
                 </dev/null >"$startup_log" 2>&1 9>&- &
@@ -195,6 +287,7 @@ case ${1:-} in
         for (( index=0; index<stages+baseline; index++ )); do
             stop_node "$(node_dir "$index")" || status=1
         done
+        stop_keeper || status=1
         exit "$status"
         ;;
     "") usage ;;
@@ -215,7 +308,7 @@ fi
 [[ $# == 0 && -f $gguf ]] || usage
 base_port=${BASE_HTTP_PORT:-18133}
 model=granite
-if [[ ! $base_port =~ ^[1-9][0-9]{0,4}$ ]] || (( base_port + 2 * (stages + baseline) > 65536 )); then
+if [[ ! $base_port =~ ^[1-9][0-9]{0,4}$ ]] || (( base_port + 2 * (stages + baseline) + 1 > 65536 )); then
     printf 'Invalid HTTP port range\n' >&2
     exit 2
 fi
