@@ -26,6 +26,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("staged-functions", help="print the CREATE FUNCTION statements of sql/staged.sql")
     sub.add_parser("kv-cache-schema", help="print the shared KV cache DDL of sql/kv_cache.sql")
 
+    tl = sub.add_parser("load-tensors", help="load the graph and the weights that llm_generate_tensor needs, after load")
+    tl.add_argument("gguf")
+    tl.add_argument("--db", required=True)
+    tl.add_argument("--model", required=True)
+    sub.add_parser("tensor-functions", help="print sql/tensor.sql")
+
     dr = sub.add_parser("drop", help="remove a model from a data directory")
     dr.add_argument("--db", required=True)
     dr.add_argument("--model", required=True)
@@ -55,6 +61,14 @@ def main(argv: list[str] | None = None) -> int:
         from .staged_sql import kv_cache_sql
 
         sys.stdout.write(kv_cache_sql())
+    elif a.cmd == "load-tensors":
+        from .tensor_sql import load_tensors
+
+        load_tensors(a.gguf, a.db, a.model)
+    elif a.cmd == "tensor-functions":
+        from .tensor_sql import functions_sql
+
+        sys.stdout.write(functions_sql())
     elif a.cmd == "drop":
         from .load import drop
 

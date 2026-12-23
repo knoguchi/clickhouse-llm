@@ -484,10 +484,13 @@ def compact(db_path: str | Path, model: str, log=print) -> None:
 
 def drop(db_path: str | Path, model: str, log=print) -> None:
     """Remove a model: its partition of every table."""
+    from .tensor_sql import GRAPHS_TABLE_SQL, tensor_table
+
     m = _quote(model)
     run_clickhouse(
         db_path,
         STAGE_TABLE_SQL + f"\nALTER TABLE llm_pipeline_stages DROP PARTITION {m};\n"
+        + GRAPHS_TABLE_SQL + f"\nALTER TABLE graphs DROP PARTITION {m};\nDROP TABLE IF EXISTS {tensor_table(model)} SYNC;\n"
         + "".join(f"ALTER TABLE {t} DROP PARTITION {m};\n" for t in TABLES) + f"DELETE FROM models WHERE model = {m};",
     )
     log(f"  dropped {model}")
