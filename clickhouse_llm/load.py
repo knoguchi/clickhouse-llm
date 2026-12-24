@@ -311,7 +311,7 @@ def load_model_row(gguf_path: str | Path, db_path: str | Path, model: str, log=p
     values = ", ".join(_sql_value(v) for v in row.values())
     run_clickhouse(
         db_path,
-        # models is a key-value table (EmbeddedRocksDB): the INSERT replaces the model's row
+        f"ALTER TABLE models DROP PARTITION {_quote(model)};\n"
         f"INSERT INTO models ({', '.join(row)}) VALUES ({values});",
     )
     log(f"  models: {model}")
@@ -399,8 +399,8 @@ def load_gguf(gguf_path: str | Path, db_path: str | Path, model: str, log=print)
     compact(db_path, model, log=log)
 
 
-# the tables partitioned by model (models itself is a key-value table, one row per model)
-TABLES = ("vocab", "unembed", "weights", "ffn_neurons", "vectors", "router", "merges")
+# Tables partitioned by model.
+TABLES = ("vocab", "unembed", "weights", "ffn_neurons", "vectors", "router", "merges", "models")
 
 
 def compact(db_path: str | Path, model: str, log=print) -> None:
@@ -451,6 +451,6 @@ def drop(db_path: str | Path, model: str, log=print) -> None:
     m = _quote(model)
     run_clickhouse(
         db_path,
-        "".join(f"ALTER TABLE {t} DROP PARTITION {m};\n" for t in TABLES) + f"DELETE FROM models WHERE model = {m};",
+        "".join(f"ALTER TABLE {t} DROP PARTITION {m};\n" for t in TABLES),
     )
     log(f"  dropped {model}")
