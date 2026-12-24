@@ -48,6 +48,24 @@ Run all commands from the repository root. Create the tables and functions in a 
 clickhouse local --path data/llm --queries-file sql/schema.sql
 ```
 
+<details>
+<summary>Upgrading an existing database with an EmbeddedRocksDB models table</summary>
+
+Running `schema.sql` again leaves existing tables unchanged. Before switching to a build without RocksDB,
+stop other writers and run the following SQL once in the existing database with the old binary.
+This copies only the metadata. The weights stay in place.
+
+```sql
+CREATE TABLE models_new AS models
+ENGINE = MergeTree PARTITION BY model ORDER BY model
+SETTINGS old_parts_lifetime = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0;
+INSERT INTO models_new SELECT * FROM models;
+EXCHANGE TABLES models AND models_new;
+DROP TABLE models_new SYNC;
+```
+
+</details>
+
 Load each model under a name of your choice, which is the first argument of `queryLLM`.
 The loader fills the tables from the GGUF file (the weights, the vocabulary and the tokenizer's BPE merges) and then merges each table into one part.
 Qwen3 30B-A3B takes about half an hour, the small models about a minute.
@@ -274,7 +292,7 @@ They read the model's hyperparameters, stop tokens, tokenizer regexes and chat t
 
 The loader takes GGUF files whose architecture (`general.architecture`, llama.cpp's name for the kind of network) is `granitemoe`, `qwen3` (dense Qwen3, such as Qwen3 0.6B) or `qwen3moe` (Qwen3 mixture of experts, such as Qwen3 30B-A3B).
 
-The weight tables are partitioned by model and `models` is a key-value table, so removing a model drops its partitions and its row.
+The weights and metadata are partitioned by model. Reloading a model replaces its partitions. Removing it drops them.
 
 ```bash
 uv run clickhouse-llm drop --db data/llm --model qwen3-0.6b

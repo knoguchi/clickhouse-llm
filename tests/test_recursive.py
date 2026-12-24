@@ -78,13 +78,18 @@ def test_two_models_in_one_database(tmp_path):
     """Two models side by side: the model name picks one; each partition is one part after the
     load, with no replaced parts left; dropping one model leaves the other."""
     from conftest import write_moe_gguf, write_qwen_gguf
-    from clickhouse_llm.load import drop, load_gguf
+    from clickhouse_llm.load import drop, load_gguf, load_model_row
 
     g, q = tmp_path / "g.gguf", tmp_path / "q.gguf"
     write_moe_gguf(g)
     write_qwen_gguf(q, moe=False)
     db = make_db(g, tmp_path / "db", "tiny-granite")
+    # Start with stale metadata. Reloading must replace it and preserve Granite's row.
+    load_model_row(g, db, "tiny-qwen3", log=lambda *a: None)
     load_gguf(q, db, "tiny-qwen3", log=lambda *a: None)
+    assert run_clickhouse(db, "SELECT model FROM models ORDER BY model FORMAT TSV").split() == [
+        "tiny-granite", "tiny-qwen3"
+    ]
     for name, path in (("tiny-granite", g), ("tiny-qwen3", q)):
         m = Model(GGUFModel(path))
         rows = [json.loads(line) for line in run_clickhouse(db, RecursiveSQL(f"'{name}'").query(PROMPT, N_NEW)).splitlines()]
