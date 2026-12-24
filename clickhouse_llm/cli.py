@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import sys
 
+from .graph import WEIGHTS
+
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="clickhouse-llm")
@@ -30,6 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     tl.add_argument("gguf")
     tl.add_argument("--db", required=True)
     tl.add_argument("--model", required=True)
+    tl.add_argument("--weights", choices=WEIGHTS, default="int8", help="the type of the matrices")
     sub.add_parser("tensor-functions", help="print sql/tensor.sql")
 
     dr = sub.add_parser("drop", help="remove a model from a data directory")
@@ -64,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "load-tensors":
         from .tensor_sql import load_tensors
 
-        load_tensors(a.gguf, a.db, a.model)
+        load_tensors(a.gguf, a.db, a.model, a.weights)
     elif a.cmd == "tensor-functions":
         from .tensor_sql import functions_sql
 

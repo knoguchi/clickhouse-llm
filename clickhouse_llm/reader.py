@@ -89,6 +89,10 @@ class GGUFModel:
             raise NotImplementedError(f"{name}: cannot dequantize ggml type {t.tensor_type.name}") from e
         return np.ascontiguousarray(arr, dtype=np.float32).reshape(shape)
 
+    def data_bytes(self, name: str) -> np.ndarray:
+        """Return the bytes of the tensor as they are in the file."""
+        return self._tensors[name].data.reshape(-1).view(np.uint8)
+
     # ------------------------------------------------------------------- vocab
     def tokens(self) -> list[str]:
         return self.field_value("tokenizer.ggml.tokens") or []

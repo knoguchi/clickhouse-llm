@@ -85,10 +85,10 @@ MOE_VOCAB = len(tiny_tokenizer.vocab("granite")[0])
 QWEN_VOCAB = len(tiny_tokenizer.vocab("qwen3")[0])
 
 
-def moe_arrays(seed: int = 1) -> dict[str, np.ndarray]:
+def moe_arrays(seed: int = 1, n_embd: int = MOE["n_embd"]) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(seed)
     f = lambda *s: (0.3 * rng.standard_normal(s)).astype(np.float32)  # noqa: E731
-    D, F, E = MOE["n_embd"], MOE["n_ff"], MOE["n_expert"]
+    D, F, E = n_embd, MOE["n_ff"], MOE["n_expert"]
     kv = D // MOE["n_head"] * MOE["n_head_kv"]
     arrays = {"token_embd.weight": f(MOE_VOCAB, D), "output_norm.weight": 1 + f(D)}
     for i in range(MOE["n_layer"]):
@@ -108,12 +108,14 @@ def moe_arrays(seed: int = 1) -> dict[str, np.ndarray]:
     return arrays
 
 
-def write_moe_gguf(path) -> dict[str, np.ndarray]:
-    arrays = moe_arrays()
+def write_moe_gguf(path, q8: bool = False) -> dict[str, np.ndarray]:
+    """``q8`` stores the matrices as Q8_0, whose blocks have 32 elements."""
+    n_embd = 32 if q8 else MOE["n_embd"]
+    arrays = moe_arrays(n_embd=n_embd)
     w = GGUFWriter(str(path), "granitemoe")
     w.add_block_count(MOE["n_layer"])
     w.add_context_length(128)
-    w.add_embedding_length(MOE["n_embd"])
+    w.add_embedding_length(n_embd)
     w.add_feed_forward_length(MOE["n_ff"])
     w.add_head_count(MOE["n_head"])
     w.add_head_count_kv(MOE["n_head_kv"])
@@ -127,7 +129,11 @@ def write_moe_gguf(path) -> dict[str, np.ndarray]:
     w.add_logit_scale(2.0)
     tiny_tokenizer.add_tokenizer(w, "granite")
     for name, arr in arrays.items():
-        w.add_tensor(name, arr)
+        if q8 and arr.ndim > 1:
+            q = GGMLQuantizationType.Q8_0
+            w.add_tensor(name, quantize(arr, q), raw_dtype=q)
+        else:
+            w.add_tensor(name, arr)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()

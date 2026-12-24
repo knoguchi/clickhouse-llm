@@ -32,9 +32,15 @@ def tensor_table_sql(model: str) -> str:
     return f"'tensors_' || replaceRegexpAll({model}, '[^0-9A-Za-z]', '_')"
 
 
-def create_tensor_table(model: str) -> str:
+def tensor_type(dtypes: list[str]) -> str:
+    """The type of a column with tensors of these types."""
+    types = [f"Tensor({d})" for d in dtypes]
+    return types[0] if len(types) == 1 else f"Variant({', '.join(types)})"
+
+
+def create_tensor_table(model: str, column_type: str) -> str:
     return (
-        f"CREATE TABLE IF NOT EXISTS {tensor_table(model)} (position UInt32, tensor Tensor(Float32))\n"
+        f"CREATE TABLE IF NOT EXISTS {tensor_table(model)} (position UInt32, tensor {column_type})\n"
         "ENGINE = MergeTree ORDER BY position\n"
         "SETTINGS min_bytes_for_wide_part = 0, old_parts_lifetime = 1, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0;"
     )
@@ -90,36 +96,41 @@ def functions_sql(max_tokens: int = 256) -> str:
     )
 
 
-def load_tensors(gguf_path, db_path, model: str, log=print) -> None:
+def load_tensors(gguf_path, db_path, model: str, weights: str = "int8", log=print) -> None:
     """Load the graph and the weights of a model for ``llm_generate_tensor``. The tokenizer and the
-    hyperparameters come from ``load``."""
+    hyperparameters come from ``load``. ``weights`` is one of ``graph.WEIGHTS``."""
     import tempfile
     from pathlib import Path
 
-    from .graph import build_graph, weight_infos, weight_shape
+    from .graph import build_graph, weight_list
     from .load import run_clickhouse
     from .reader import GGUFModel
 
     g = GGUFModel(gguf_path)
-    graph = build_graph(g)
+    graph = build_graph(g, weights)
+    rows = weight_list(g, weights)
+    # RowBinary numbers the types of a Variant in the order of their names
+    dtypes = sorted({w.dtype for w in rows})
+    column_type = tensor_type(dtypes)
     table = tensor_table(model)
-    allow = "SET allow_experimental_tensor_type = 1;\n"
+    allow = "SET allow_experimental_tensor_type = 1, allow_suspicious_variant_types = 1;\n"
     # tensor_run reads whole tables: a repeated load must not leave rows of the previous one
-    run_clickhouse(db_path, f"{allow}{GRAPHS_TABLE_SQL}\nDROP TABLE IF EXISTS {table} SYNC;\n{create_tensor_table(model)}")
-    infos = weight_infos(g)
+    run_clickhouse(db_path, f"{allow}{GRAPHS_TABLE_SQL}\nDROP TABLE IF EXISTS {table} SYNC;\n{create_tensor_table(model, column_type)}")
     by_layer: dict[int, list[int]] = {}
-    for position, info in enumerate(infos):
-        by_layer.setdefault(info.layer, []).append(position)
+    for position, w in enumerate(rows):
+        by_layer.setdefault(w.info.layer, []).append(position)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "tensors.bin"
         for positions in by_layer.values():
             with open(path, "wb") as f:
                 for position in positions:
-                    _write_row(f, position, weight_shape(infos[position]), g.dequantized(infos[position].name))
+                    w = rows[position]
+                    variant = dtypes.index(w.dtype) if len(dtypes) > 1 else None
+                    _write_row(f, position, variant, w.shape, _values(g, w))
             run_clickhouse(
                 db_path,
                 f"{allow}INSERT INTO {table} SELECT * FROM file({_quote(str(path))}, RowBinary, "
-                "'position UInt32, tensor Tensor(Float32)') SETTINGS max_block_size = 1, max_threads = 1;",
+                f"'position UInt32, tensor {column_type}') SETTINGS max_block_size = 1, max_threads = 1;",
             )
         path = Path(tmp) / "graph.txt"
         path.write_text(graph)
@@ -131,11 +142,32 @@ def load_tensors(gguf_path, db_path, model: str, log=print) -> None:
             # one part, so that no merge changes the version of the weights later
             f"{allow}OPTIMIZE TABLE {table} FINAL SETTINGS optimize_throw_if_noop = 1, lock_acquire_timeout = 86400;",
         )
-    log(f"  {table}: {len(infos)} tensors")
+    log(f"  {table}: {len(rows)} tensors")
 
 
-def _write_row(f, position: int, shape: tuple[int, ...], values) -> None:
-    """A row (position UInt32, tensor Tensor(Float32)) in RowBinary."""
+def quantize(matrix):
+    """Int8 and the scale of each row: the largest number of a row becomes 127 or -127."""
+    import numpy as np
+
+    scale = np.abs(matrix).max(axis=-1, keepdims=True) / 127
+    scale[scale == 0] = 1
+    return np.rint(matrix / scale).astype(np.int8), scale.astype(np.float32)
+
+
+def _values(g, w):
+    """The elements of a weight in the order of the table."""
+    if w.dtype == "Q8_0":
+        return g.data_bytes(w.info.name)  # column-major in both
+    values = g.dequantized(w.info.name)
+    if w.is_scale:
+        return quantize(values)[1]
+    if w.dtype == "Int8":
+        values = quantize(values)[0]
+    return values.swapaxes(-1, -2) if values.ndim > 1 else values
+
+
+def _write_row(f, position: int, variant: int | None, shape: tuple[int, ...], values) -> None:
+    """A row (position UInt32, tensor ...) in RowBinary. ``variant`` is None if the column isn't a Variant."""
     import numpy as np
 
     def varint(n: int) -> bytes:
@@ -145,8 +177,6 @@ def _write_row(f, position: int, shape: tuple[int, ...], values) -> None:
             n >>= 7
         return bytes(out + bytes([n]))
 
-    if values.ndim > 1:
-        values = values.swapaxes(-1, -2)
-    f.write(np.uint32(position).astype("<u4").tobytes())
+    f.write(np.uint32(position).astype("<u4").tobytes() + (b"" if variant is None else bytes([variant])))
     f.write(varint(len(shape)) + np.array(shape, "<u8").tobytes() + varint(values.size))
-    np.ascontiguousarray(values, "<f4").tofile(f)
+    np.ascontiguousarray(values).tofile(f)

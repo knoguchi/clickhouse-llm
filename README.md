@@ -111,10 +111,10 @@ clickhouse local --path data/llm --format TSVRaw --query "SELECT queryLLM('qwen3
 
 ## Generation with `tensor_run`
 
-`llm_generate_tensor` takes the same arguments as `llm_generate` and returns the same tokens, about 50 times faster.
+`llm_generate_tensor` takes the same arguments as `llm_generate` and is over 100 times faster per token.
 One iteration of its recursive CTE makes one token: the function `tensor_run` computes all layers at once, and the KV cache is a value in the row that the recursion passes on.
 The model is data, a graph in the table `graphs` and its weights in a table of its own, so ClickHouse knows nothing about it.
-The weights stay in a cache of the server, which takes 5 GB of memory for Granite.
+The weights stay in a cache of the server, which takes 1.3 GB of memory for Granite.
 
 It needs a ClickHouse built from the [`tensor-type` branch](https://github.com/knoguchi/ClickHouse/tree/tensor-type), which adds `tensor_run`, and supports the `granitemoe` architecture.
 After `clickhouse-llm load`, add the functions and load the graph and the weights.
@@ -124,6 +124,10 @@ clickhouse local --path data/llm --queries-file sql/tensor.sql
 uv run clickhouse-llm load-tensors models/granite-3.1-1b-a400m-instruct-Q8_0.gguf --db data/llm --model granite
 ```
 
+The matrices are rounded to `Int8`, with a scale for each output, which can change the answer.
+With `--weights float32`, the tokens are the same as those of `llm_generate`.
+`--weights q8_0` keeps the blocks of the GGUF file.
+
 ```sql
 SELECT llm_detokenize('granite', llm_generate_tensor('granite', llm_chat('granite', 'What is the capital of Japan?'), 32))
 ```
@@ -132,10 +136,10 @@ Granite 3.1 1B-A400M on the same Linux machine, with a prompt of 50 tokens:
 
 | | `llm_generate` | `llm_generate_tensor` |
 |---|---:|---:|
-| First token, tokenizer included | 82 s | 2.4 s |
-| Each further token | 4.9 s | 0.09 s |
+| First token, tokenizer included | 30 s | 0.9 s |
+| Each further token | 3.5 s | 0.03 s |
 
-The first query after a start of the server also loads the weights, which takes about 5 s.
+The first query after a start of the server also loads the weights, which takes about 1.5 s.
 
 ## Distributed generation
 
