@@ -46,3 +46,43 @@ FROM
 SELECT arrayMap(p -> p.2, arraySort(groupArray((made, toks[1])))) FROM r WHERE made > 0 AND NOT has(g_stop, toks[1])
 SETTINGS max_recursive_cte_evaluation_depth = 266, allow_experimental_tensor_type = 1
 );
+
+-- The same with the Q8_0 weights of the GGUF file.
+CREATE OR REPLACE FUNCTION llm_generate_q8 AS (llm_model_, llm_prompt_, llm_max_tokens_) -> (
+WITH RECURSIVE
+assumeNotNull((SELECT any(n_layer) FROM models WHERE model = llm_model_)) AS g_n_layer,
+assumeNotNull((SELECT any(n_head_kv) FROM models WHERE model = llm_model_)) AS g_n_head_kv,
+assumeNotNull((SELECT any(head_dim) FROM models WHERE model = llm_model_)) AS g_head_dim,
+assumeNotNull((SELECT any(rope_base) FROM models WHERE model = llm_model_)) AS g_rope_base,
+assumeNotNull((SELECT any(stop) FROM models WHERE model = llm_model_)) AS g_stop,
+(SELECT any(graph) FROM graphs WHERE model = llm_model_ || '_q8') AS g_graph,
+r AS
+(
+-- made: how many tokens are generated; toks: the tokens to process; old: how many are in the cache
+SELECT toUInt32(0) AS made, llm_tokenize(llm_model_, llm_prompt_) AS toks, toUInt64(0) AS old,
+       ([2 * g_n_layer, g_n_head_kv, 0, g_head_dim], [])::Tensor(Float32) AS cache
+UNION ALL
+SELECT made + 1 AS made, out.1.data AS toks, all AS old, out.2 AS cache
+FROM
+(
+    SELECT made, all,
+           tensor_run(g_graph, 'tensors_' || replaceRegexpAll(llm_model_ || '_q8', '[^0-9A-Za-z]', '_'),
+               ([n], toks)::Tensor(UInt32),
+               ([n, intDiv(g_head_dim, 2), 1], arrayMap(a -> cos(a), angles))::Tensor(Float32),
+               ([n, intDiv(g_head_dim, 2), 1], arrayMap(a -> sin(a), angles))::Tensor(Float32),
+               -- a token sees itself and the tokens before it
+               ([n, all], arrayFlatten(arrayMap(p -> arrayMap(k -> if(k <= p, 0, -inf), range(all)), range(old, all))))::Tensor(Float32),
+               ([1], [n - 1])::Tensor(UInt32),
+               cache) AS out
+    FROM
+    (
+        SELECT made, toks, old, cache, length(toks) AS n, old + n AS all,
+               arrayFlatten(arrayMap(p -> arrayMap(i -> p * pow(g_rope_base, -2 * i / g_head_dim), range(intDiv(g_head_dim, 2))), range(old, all))) AS angles
+        FROM r
+        WHERE made < least(toUInt32(llm_max_tokens_), 256) AND (made = 0 OR NOT has(g_stop, toks[1]))
+    )
+)
+)
+SELECT arrayMap(p -> p.2, arraySort(groupArray((made, toks[1])))) FROM r WHERE made > 0 AND NOT has(g_stop, toks[1])
+SETTINGS max_recursive_cte_evaluation_depth = 266, allow_experimental_tensor_type = 1
+);

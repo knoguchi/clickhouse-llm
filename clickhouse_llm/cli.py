@@ -28,11 +28,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("staged-functions", help="print the CREATE FUNCTION statements of sql/staged.sql")
     sub.add_parser("kv-cache-schema", help="print the shared KV cache DDL of sql/kv_cache.sql")
 
-    tl = sub.add_parser("load-tensors", help="load the graph and the weights that llm_generate_tensor needs, after load")
+    tl = sub.add_parser("load-tensors", help="load the graph and the weights that llm_generate_tensor or llm_generate_q8 needs, after load")
     tl.add_argument("gguf")
     tl.add_argument("--db", required=True)
     tl.add_argument("--model", required=True)
-    tl.add_argument("--weights", choices=WEIGHTS, default="int8", help="the type of the matrices")
+    tl.add_argument("--weights", choices=WEIGHTS, default="int8", help="the type of the matrices; q8_0 is for llm_generate_q8")
     sub.add_parser("tensor-functions", help="print sql/tensor.sql")
 
     dr = sub.add_parser("drop", help="remove a model from a data directory")

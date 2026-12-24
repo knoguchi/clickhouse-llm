@@ -126,10 +126,16 @@ uv run clickhouse-llm load-tensors models/granite-3.1-1b-a400m-instruct-Q8_0.ggu
 
 The matrices are rounded to `Int8`, with a scale for each output, which can change the answer.
 With `--weights float32`, the tokens are the same as those of `llm_generate`.
-`--weights q8_0` keeps the blocks of the GGUF file.
+
+`llm_generate_q8` uses the Q8_0 weights of the GGUF file unchanged. They have their own table, so both functions can be used side by side.
+
+```bash
+uv run clickhouse-llm load-tensors models/granite-3.1-1b-a400m-instruct-Q8_0.gguf --db data/llm --model granite --weights q8_0
+```
 
 ```sql
-SELECT llm_detokenize('granite', llm_generate_tensor('granite', llm_chat('granite', 'What is the capital of Japan?'), 32))
+SELECT llm_detokenize('granite', llm_generate_tensor('granite', llm_chat('granite', 'What is the capital of Japan?'), 32));
+SELECT llm_detokenize('granite', llm_generate_q8('granite', llm_chat('granite', 'What is the capital of Japan?'), 32));
 ```
 
 Granite 3.1 1B-A400M on the same Linux machine, with a prompt of 50 tokens:

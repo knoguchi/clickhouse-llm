@@ -10,7 +10,7 @@ from reference import Model
 from clickhouse_llm.graph import WEIGHTS, build_graph
 from clickhouse_llm.load import drop, run_clickhouse
 from clickhouse_llm.reader import GGUFModel
-from clickhouse_llm.tensor_sql import functions_sql, load_tensors, quantize, tokens_select
+from clickhouse_llm.tensor_sql import Q8_SUFFIX, functions_sql, load_tensors, quantize, tokens_select
 
 PROMPTS = ([146, 28, 93, 114], [5], list(range(1, 11)))
 N_NEW = 6
@@ -57,22 +57,28 @@ def greedy(m, prompt):
     return seq[len(prompt) :]
 
 
-def generate(db, prompt):
-    return json.loads(run_clickhouse(db, tokens_select(f"'{MODEL}'", f"{prompt}::Array(UInt32)", str(N_NEW), N_NEW)))
+def select(weights, prompt):
+    suffix = Q8_SUFFIX if weights == "q8_0" else ""
+    return tokens_select(f"'{MODEL}'", f"{prompt}::Array(UInt32)", str(N_NEW), N_NEW, suffix)
+
+
+def generate(db, weights, prompt):
+    return json.loads(run_clickhouse(db, select(weights, prompt)))
 
 
 def test_same_tokens_as_the_reference(loaded):
     path, db, weights = loaded
     m = reference(path, weights)
     for prompt in PROMPTS:
-        assert generate(db, prompt) == greedy(m, prompt)
+        assert generate(db, weights, prompt) == greedy(m, prompt)
 
 
 def test_same_tokens_as_llm_generate(loaded):
     _, db, weights = loaded
     if weights == "int8":
         pytest.skip("llm_generate does not round")
-    a, b = (run_clickhouse(db, f"SELECT {f}('{MODEL}', 'a b', 5)") for f in ("llm_generate", "llm_generate_tensor"))
+    function = "llm_generate_q8" if weights == "q8_0" else "llm_generate_tensor"
+    a, b = (run_clickhouse(db, f"SELECT {f}('{MODEL}', 'a b', 5)") for f in ("llm_generate", function))
     assert a == b and len(json.loads(a)) == 5
 
 
@@ -83,7 +89,7 @@ def test_stops_at_stop_token(loaded):
     # a prompt after which not all tokens are the same
     prompt, out = next((p, o) for p in PROMPTS if len(set(o := greedy(m, p))) > 1)
     at = next(i for i in range(1, N_NEW) if out[i] not in out[:i])
-    sql = tokens_select(f"'{MODEL}'", f"{prompt}::Array(UInt32)", str(N_NEW), N_NEW)
+    sql = select(weights, prompt)
     stop = "assumeNotNull((SELECT any(stop) FROM models WHERE model = '" + MODEL + "')) AS g_stop"
     assert stop in sql
     assert json.loads(run_clickhouse(db, sql.replace(stop, f"[{out[at]}]::Array(UInt32) AS g_stop"))) == out[:at]
@@ -91,9 +97,9 @@ def test_stops_at_stop_token(loaded):
 
 def test_loading_again_replaces_and_drop_removes(loaded):
     path, db, weights = loaded
-    before = generate(db, PROMPTS[0])
+    before = generate(db, weights, PROMPTS[0])
     load_tensors(path, db, MODEL, weights, log=lambda *a: None)
-    assert generate(db, PROMPTS[0]) == before
+    assert generate(db, weights, PROMPTS[0]) == before
     drop(db, MODEL, log=lambda *a: None)
     assert run_clickhouse(db, "SELECT count() FROM graphs").strip() == "0"
     assert run_clickhouse(db, "SELECT count() FROM system.tables WHERE name LIKE 'tensors%'").strip() == "0"
